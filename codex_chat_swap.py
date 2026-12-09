@@ -1,6 +1,7 @@
 """Manual account switching for an open Codex CLI conversation."""
 
 import asyncio
+from functools import partial
 import os
 from pathlib import Path
 import sys
@@ -12,7 +13,7 @@ from xswap.core.errors import LiveError, SwapError
 from xswap.core.quota import window_percent
 from xswap.manager import Manager
 from xswap.providers.codex import codex_cli
-from xswap.providers.codex.live import AccountPool, IdentityMismatch, buckets_available, failure_reason, token_emails
+from xswap.providers.codex.live import AccountPool, IdentityMismatch, SignInRequired, buckets_available, failure_reason, token_emails
 from xswap.providers.codex.usage import CODEX_QUOTA, normalize_limits
 
 
@@ -27,8 +28,15 @@ class UnverifiedAccount(IdentityMismatch):
 
 
 class ManualBridge(codex_cli.WebSocketBridge):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, pool, server_command, *args, yolo=False, **kwargs):
+        if yolo:
+            # The remote TUI rejects permission flags when resuming a thread.
+            server_command = [
+                *server_command,
+                "-c", 'sandbox_mode="danger-full-access"',
+                "-c", 'approval_policy="never"',
+            ]
+        super().__init__(pool, server_command, *args, **kwargs)
         self.turns_idle = asyncio.Event()
 
     async def before_turn(self, model=None):
@@ -118,10 +126,19 @@ class ManualBridge(codex_cli.WebSocketBridge):
                     except TimeoutError:
                         raise LiveError("Codex is still working in the background. Try /swap again once it finishes.") from None
                 names = self.pool.names
-                candidate = names[(names.index(self.current) + 1) % len(names)]
-                credentials, limits = await asyncio.to_thread(
-                    self.pool.prepare, candidate, require_quota=False,
-                )
+                next_index = names.index(self.current) + 1
+                sign_in_errors = []
+                for candidate in (*names[next_index:], *names[:next_index - 1]):
+                    try:
+                        credentials, limits = await asyncio.to_thread(
+                            self.pool.prepare, candidate, require_quota=False,
+                        )
+                    except SignInRequired as error:
+                        sign_in_errors.append(str(error))
+                        continue
+                    break
+                else:
+                    raise LiveError(". ".join(sign_in_errors) or "No other account is available.")
                 if (
                     credentials["chatgptAccountId"] == self.current_id
                     and (self.verified_identity or "").casefold() in token_emails(credentials["accessToken"])
@@ -138,6 +155,11 @@ class ManualBridge(codex_cli.WebSocketBridge):
 
 
 def main(args):
+    # codex-swap-yolo prepends this flag before forwarding user arguments.
+    yolo = bool(args and args[0] == "--yolo")
+    if yolo:
+        args = args[1:]
+
     if args in (["-h"], ["--help"]):
         print(
             "codex-swap add NAME   sign in to another ChatGPT account once\n"
@@ -171,8 +193,10 @@ def main(args):
         return asyncio.run(
             codex_cli.serve_cli(
                 pool, str(binary), args, env, run_dir / "status.json",
-                Path(temporary) / "rpc.sock", bridge_class=ManualBridge,
-                resume_launcher="codex-swap", server_executable=official,
+                Path(temporary) / "rpc.sock",
+                bridge_class=partial(ManualBridge, yolo=yolo),
+                resume_launcher="codex-swap-yolo" if yolo else "codex-swap",
+                server_executable=official,
             ),
         )
 

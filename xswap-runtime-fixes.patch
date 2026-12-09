@@ -1,0 +1,62 @@
+--- a/src/xswap/providers/codex/live.py	2026-11-25 18:19:53.848289556 +0300
++++ b/src/xswap/providers/codex/live.py	2026-12-09 19:03:27.893822488 +0300
+@@ -274,8 +274,16 @@
+             raw = read_limits(self.codex, self.manager.env(home), timeout=8)
+         except UsageError as exc:
+             if is_sign_in_failure(exc):
+-                self.manager.remember_auth_failure(name, label)
+-                raise SignInRequired(sign_in_required(name)) from None
++                # The usage endpoint 403s on region/IP even when the ChatGPT
++                # login itself is fine. Verify the local token instead: if it
++                # is still valid, treat this as an outage (unknown quota) and
++                # let the chat open. A genuinely expired token still fails in
++                # load_credentials and is reported as sign-in required.
++                try:
++                    load_credentials(home)
++                except Exception:
++                    self.manager.remember_auth_failure(name, label)
++                    raise SignInRequired(sign_in_required(name)) from None
+             # Credentials are already validated; a usage-service outage is not
+             # a login problem. Callers that can re-check later may continue.
+             if require_quota:
+@@ -716,14 +724,18 @@
+             # A login the service rejected is different: start on another pool
+             # member instead of installing tokens the server will refuse.
+             start = await asyncio.to_thread(self.pool.first_available)
++            # Answer the TUI before the slow per-account quota probes: Codex
++            # times out waiting for initialize while we are still checking
++            # three dead logins on the network. Send the reply now, finish
++            # installing the account in the background.
++            self.booting, self.initialized = False, True
++            self.emit({'id': message['id'], 'result': result})
+             try:
+                 credentials, raw = await asyncio.to_thread(self.pool.prepare, start, require_quota=False)
+                 await self.install(start, credentials, raw)
+             except SignInRequired:
+                 if not await self.choose({start}):
+                     raise
+-            self.booting, self.initialized = False, True
+-            self.emit({'id': message['id'], 'result': result})
+             return
+         if method == 'initialized':
+             return
+@@ -773,7 +785,7 @@
+     async def run(self) -> None:
+         self.process = await asyncio.create_subprocess_exec(*self.argv, stdin=asyncio.subprocess.PIPE,
+             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+-            env=self.env, start_new_session=True, limit=32 * 1024 * 1024)
++            env=self.env, start_new_session=True, limit=256 * 1024 * 1024)  # big thread pages (base64 images)
+         readers = [asyncio.create_task(self.server_reader()), asyncio.create_task(self.client_reader()),
+                    asyncio.create_task(self.manual_switch_reader())]
+         failure = None
+--- a/src/xswap/providers/codex/codex_cli.py	2026-11-25 18:19:53.850095915 +0300
++++ b/src/xswap/providers/codex/codex_cli.py	2026-12-08 19:33:25.151194267 +0300
+@@ -396,7 +396,7 @@
+         finally:
+             os.close(lock)
+ 
+-    async with unix_serve(handle, str(socket_path), max_size=32*1024*1024,
++    async with unix_serve(handle, str(socket_path), max_size=256*1024*1024,  # large rollout pages (base64 images)
+                            compression=None, origins=[None]) as listener:
+         socket_path.chmod(0o600)
+         # Explicit cwd preserves normal local CLI working-directory semantics.
