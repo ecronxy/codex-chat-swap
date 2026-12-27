@@ -1,0 +1,349 @@
+diff --git i/codex-rs/tui/src/app/exit_summary.rs w/codex-rs/tui/src/app/exit_summary.rs
+index 10f40e9..2920d98 100644
+--- i/codex-rs/tui/src/app/exit_summary.rs
++++ w/codex-rs/tui/src/app/exit_summary.rs
+@@ -193,6 +193,17 @@ impl AppExitInfo {
+             }
+         };
+         let mut lines = self.archive_warnings;
++        // The local launcher owns the server lifetime and prints the saved
++        // thread's resume command. The private socket is gone after exit.
++        if self.disconnect_info.is_some()
++            && std::env::var_os("CODEX_CHAT_SWAP").is_some()
++            && std::env::var_os("XSWAP_RAW_EXIT").as_deref() != Some(std::ffi::OsStr::new("1"))
++        {
++            if !self.token_usage.is_zero() {
++                lines.push(self.token_usage.to_string());
++            }
++            return lines;
++        }
+         if let Some(disconnect) = self.disconnect_info
+             && let Some(thread_id) = self.thread_id
+         {
+diff --git i/codex-rs/tui/src/app/thread_routing.rs w/codex-rs/tui/src/app/thread_routing.rs
+index 59aae7f..3ada85a 100644
+--- i/codex-rs/tui/src/app/thread_routing.rs
++++ w/codex-rs/tui/src/app/thread_routing.rs
+@@ -1082,6 +1082,19 @@ impl App {
+                 widget.accept_realtime_speech(*delivery_id);
+                 Ok(true)
+             }
++            AppCommand::SwapAccount => {
++                // The local bridge handles this marker before it reaches the app server.
++                let result = app_server
++                    .thread_shell_command(thread_id, ": codex-chat-swap".into())
++                    .await;
++                match result {
++                    Ok(()) => self
++                        .chat_widget
++                        .add_info_message("Switched ChatGPT account.".into(), /*hint*/ None),
++                    Err(error) => self.chat_widget.add_error_message(format!("{error:#}")),
++                }
++                Ok(true)
++            }
+             AppCommand::RunUserShellCommand { command } => {
+                 if app_server.thread_params_mode()
+                     == crate::app_server_session::ThreadParamsMode::Cloud
+diff --git i/codex-rs/tui/src/app/view_routing.rs w/codex-rs/tui/src/app/view_routing.rs
+index 860584b..8ba8d7d 100644
+--- i/codex-rs/tui/src/app/view_routing.rs
++++ w/codex-rs/tui/src/app/view_routing.rs
+@@ -405,6 +405,7 @@ impl ThreadView {
+             | AppEvent::OpenReviewCustomPrompt
+             | AppEvent::CodexOp(
+                 AppCommand::RunUserShellCommand { .. }
++                | AppCommand::SwapAccount
+                 | AppCommand::UserTurn { .. }
+                 | AppCommand::OverrideTurnContext { .. }
+                 | AppCommand::ReloadUserConfig
+diff --git i/codex-rs/tui/src/app_command.rs w/codex-rs/tui/src/app_command.rs
+index 7f08689..2defe1a 100644
+--- i/codex-rs/tui/src/app_command.rs
++++ w/codex-rs/tui/src/app_command.rs
+@@ -110,6 +110,7 @@ pub(crate) enum AppCommand {
+     RunUserShellCommand {
+         command: String,
+     },
++    SwapAccount,
+     UserTurn {
+         turn_trigger: &'static str,
+         cloud_submission: CloudSubmissionIntent,
+diff --git i/codex-rs/tui/src/chatwidget/slash_dispatch.rs w/codex-rs/tui/src/chatwidget/slash_dispatch.rs
+index 37b7a6b..4217511 100644
+--- i/codex-rs/tui/src/chatwidget/slash_dispatch.rs
++++ w/codex-rs/tui/src/chatwidget/slash_dispatch.rs
+@@ -475,6 +475,9 @@ impl ChatWidget {
+             SlashCommand::Presets => {
+                 self.open_quick_dial_menu();
+             }
++            SlashCommand::Swap => {
++                self.submit_op(AppCommand::SwapAccount);
++            }
+             SlashCommand::Plan => {
+                 self.apply_plan_slash_command();
+             }
+@@ -1452,6 +1455,7 @@ impl ChatWidget {
+             | SlashCommand::Rc
+             | SlashCommand::Pwd
+             | SlashCommand::Usage
++            | SlashCommand::Swap
+             | SlashCommand::DebugConfig
+             | SlashCommand::Ps
+             | SlashCommand::Stop
+diff --git i/codex-rs/tui/src/slash_command.rs w/codex-rs/tui/src/slash_command.rs
+index 9e5a83f..dae9b9e 100644
+--- i/codex-rs/tui/src/slash_command.rs
++++ w/codex-rs/tui/src/slash_command.rs
+@@ -64,6 +64,7 @@ pub enum SlashCommand {
+     #[strum(to_string = "pwd", serialize = "cwd")]
+     Pwd,
+     Usage,
++    Swap,
+     DebugConfig,
+     Title,
+     Statusline,
+@@ -128,6 +129,7 @@ impl SlashCommand {
+             SlashCommand::Cd => "change the current working directory",
+             SlashCommand::Pwd => "show the current working directory",
+             SlashCommand::Usage => "view ChatGPT account analytics",
++            SlashCommand::Swap => "switch ChatGPT accounts in the current chat",
+             SlashCommand::DebugConfig => "show config layers and requirement sources for debugging",
+             SlashCommand::Title => "configure which items appear in the terminal title",
+             SlashCommand::Statusline => "configure which items appear in the status line",
+@@ -283,6 +285,7 @@ impl SlashCommand {
+             | SlashCommand::Plan
+             | SlashCommand::Cd
+             | SlashCommand::Clear
++            | SlashCommand::Swap
+             | SlashCommand::Logout
+             | SlashCommand::MemoryDrop
+             | SlashCommand::MemoryUpdate => false,
+@@ -343,6 +346,7 @@ impl SlashCommand {
+             SlashCommand::Copy => !cfg!(target_os = "android"),
+             SlashCommand::App => cfg!(any(target_os = "macos", target_os = "windows")),
+             SlashCommand::Voice => true,
++            SlashCommand::Swap => std::env::var_os("CODEX_CHAT_SWAP").is_some(),
+             SlashCommand::Rollout | SlashCommand::TestApproval => cfg!(debug_assertions),
+             _ => true,
+         }
+diff --git i/codex-rs/tui/src/tui/frame_requester.rs w/codex-rs/tui/src/tui/frame_requester.rs
+index 8e136e5..000bf2b 100644
+--- i/codex-rs/tui/src/tui/frame_requester.rs
++++ w/codex-rs/tui/src/tui/frame_requester.rs
+@@ -12,6 +12,8 @@
+ //! [“Actors with Tokio”](https://ryhl.io/blog/actors-with-tokio/), with a
+ //! dedicated scheduler task and lightweight request handles.
+ 
++use std::sync::Arc;
++use std::sync::Mutex;
+ use std::time::Duration;
+ use std::time::Instant;
+ 
+@@ -25,121 +27,100 @@ fn frame_now() -> Instant {
+     tokio::time::Instant::now().into_std()
+ }
+ 
+-/// A requester for scheduling future frame draws on the TUI event loop.
+-///
+-/// This is the handler side of an actor/handler pair with `FrameScheduler`, which coalesces
+-/// multiple frame requests into a single draw operation.
+-///
+-/// Clones of this type can be freely shared across tasks to make it possible to trigger frame draws
+-/// from anywhere in the TUI code.
++/// A burst of stream updates only needs one wakeup and its earliest deadline.
++/// Keep the deadline until delivery, even while the frame rate limiter is waiting.
+ #[derive(Clone, Debug)]
+ pub struct FrameRequester {
+-    frame_schedule_tx: mpsc::UnboundedSender<Instant>,
++    next: Arc<Mutex<Option<Instant>>>,
++    wake: mpsc::Sender<()>,
++    #[cfg(test)]
++    recorder: Option<mpsc::UnboundedSender<Instant>>,
+ }
+ 
+ impl FrameRequester {
+-    /// Create a new FrameRequester and spawn its associated FrameScheduler task.
+-    ///
+-    /// The provided `draw_tx` is used to notify the TUI event loop of scheduled draws.
+     pub fn new(draw_tx: broadcast::Sender<()>) -> Self {
+-        let (tx, rx) = mpsc::unbounded_channel();
+-        let scheduler = FrameScheduler::new(rx, draw_tx);
++        let (wake, receiver) = mpsc::channel(1);
++        let next = Arc::new(Mutex::new(None));
++        let scheduler = FrameScheduler {
++            next: Arc::clone(&next),
++            receiver,
++            draw_tx,
++            rate_limiter: FrameRateLimiter::default(),
++        };
+         tokio::spawn(scheduler.run());
+         Self {
+-            frame_schedule_tx: tx,
++            next,
++            wake,
++            #[cfg(test)]
++            recorder: None,
+         }
+     }
+ 
+-    /// Schedule a frame draw as soon as possible.
+     pub fn schedule_frame(&self) {
+         self.schedule_frame_in(Duration::ZERO);
+     }
+ 
+-    /// Schedule a frame draw to occur after the specified duration.
+     pub fn schedule_frame_in(&self, dur: Duration) {
+-        let _ = self.frame_schedule_tx.send(frame_now() + dur);
++        let at = frame_now() + dur;
++        #[cfg(test)]
++        if let Some(tx) = &self.recorder {
++            let _ = tx.send(at);
++            return;
++        }
++        let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
++        if next.is_none_or(|old| at < old) {
++            *next = Some(at);
++            // A full channel already guarantees a fresh read of the deadline.
++            let _ = self.wake.try_send(());
++        }
+     }
+-}
+ 
+-#[cfg(test)]
+-impl FrameRequester {
+-    /// Create a no-op frame requester for tests.
++    #[cfg(test)]
+     pub(crate) fn test_dummy() -> Self {
+-        let (tx, _rx) = mpsc::unbounded_channel();
+-        FrameRequester {
+-            frame_schedule_tx: tx,
++        Self {
++            next: Arc::default(),
++            wake: mpsc::channel(1).0,
++            recorder: None,
+         }
+     }
+ }
+ 
+-/// A scheduler for coalescing frame draw requests and notifying the TUI event loop.
+-///
+-/// This type is internal to `FrameRequester` and is spawned as a task to handle scheduling logic.
+-///
+-/// To avoid wasted redraw work, draw notifications are clamped to a maximum of 120 FPS (see
+-/// [`FrameRateLimiter`]).
+ struct FrameScheduler {
+-    receiver: mpsc::UnboundedReceiver<Instant>,
++    next: Arc<Mutex<Option<Instant>>>,
++    receiver: mpsc::Receiver<()>,
+     draw_tx: broadcast::Sender<()>,
+     rate_limiter: FrameRateLimiter,
+ }
+ 
+ impl FrameScheduler {
+-    /// Create a new FrameScheduler with the provided receiver and draw notification sender.
+-    fn new(receiver: mpsc::UnboundedReceiver<Instant>, draw_tx: broadcast::Sender<()>) -> Self {
+-        Self {
+-            receiver,
+-            draw_tx,
+-            rate_limiter: FrameRateLimiter::default(),
+-        }
+-    }
+-
+-    /// Run the scheduling loop, coalescing frame requests and notifying the TUI event loop.
+-    ///
+-    /// This method runs indefinitely until all senders are dropped. A single draw notification
+-    /// is sent for multiple requests scheduled before the next draw deadline.
+     async fn run(mut self) {
+-        const ONE_YEAR: Duration = Duration::from_secs(60 * 60 * 24 * 365);
+-        let mut next_deadline: Option<Instant> = None;
+         loop {
+-            let target = next_deadline.unwrap_or_else(|| frame_now() + ONE_YEAR);
+-            let deadline = tokio::time::sleep_until(target.into());
+-            tokio::pin!(deadline);
+-
+-            tokio::select! {
+-                draw_at = self.receiver.recv() => {
+-                    let Some(draw_at) = draw_at else {
+-                        // All senders dropped; exit the scheduler.
+-                        break
+-                    };
+-                    let draw_at = self.rate_limiter.clamp_deadline(draw_at);
+-                    next_deadline = Some(next_deadline.map_or(draw_at, |cur| cur.min(draw_at)));
+-
+-                    // Do not send a draw immediately here. By continuing the loop,
+-                    // we recompute the sleep target so the draw fires once via the
+-                    // sleep branch, coalescing multiple requests into a single draw.
+-                    continue;
++            let next = *self.next.lock().unwrap_or_else(|e| e.into_inner());
++            let Some(at) = next else {
++                if self.receiver.recv().await.is_none() {
++                    return;
+                 }
+-                _ = &mut deadline => {
+-                    if next_deadline.is_some() {
+-                        next_deadline = None;
+-                        // Count before notifying so requests triggered by this draw survive.
+-                        let coalesced = self.receiver.len();
+-                        self.rate_limiter.mark_emitted(frame_now());
+-                        let _ = self.draw_tx.send(());
+-
+-                        // Drain cooperatively after the draw, even for a large backlog.
+-                        for _ in 0..coalesced {
+-                            if self.receiver.recv().await.is_none() {
+-                                return;
+-                            }
+-                        }
++                continue;
++            };
++            let at = self.rate_limiter.clamp_deadline(at);
++            tokio::select! {
++                biased;
++                _ = tokio::time::sleep_until(at.into()) => {
++                    // Requests triggered by this draw belong to the next frame.
++                    *self.next.lock().unwrap_or_else(|e| e.into_inner()) = None;
++                    self.rate_limiter.mark_emitted(frame_now());
++                    let _ = self.draw_tx.send(());
++                }
++                wake = self.receiver.recv() => {
++                    if wake.is_none() {
++                        return;
+                     }
+                 }
+             }
+         }
+     }
+ }
++
+ #[cfg(test)]
+ mod tests {
+     use super::super::frame_rate_limiter::MIN_FRAME_INTERVAL;
+@@ -153,13 +134,28 @@ mod tests {
+             let (tx, rx) = mpsc::unbounded_channel();
+             (
+                 FrameRequester {
+-                    frame_schedule_tx: tx,
++                    recorder: Some(tx),
++                    ..Self::test_dummy()
+                 },
+                 rx,
+             )
+         }
+     }
+ 
++    #[tokio::test(flavor = "current_thread", start_paused = true)]
++    async fn bursts_have_constant_pending_storage() {
++        let (draw_tx, mut rx) = broadcast::channel(1);
++        let requester = FrameRequester::new(draw_tx);
++        for millis in (1..=10_000).rev() {
++            requester.schedule_frame_in(Duration::from_millis(millis));
++        }
++        assert_eq!(requester.wake.capacity(), 0);
++        time::advance(Duration::from_millis(2)).await;
++        rx.recv().await.expect("one frame");
++        drop(requester);
++        assert!(rx.recv().await.is_err());
++    }
++
+     #[tokio::test(flavor = "current_thread", start_paused = true)]
+     async fn test_schedule_frame_immediate_triggers_once() {
+         let (draw_tx, mut draw_rx) = broadcast::channel(16);

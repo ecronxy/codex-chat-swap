@@ -1,4 +1,8 @@
 #!/bin/sh
 set -eu
-project_dir=$(dirname "$(readlink -f "$0")")
-exec "$project_dir/.venv/bin/python" "$project_dir/codex_chat_swap.py" "$@"
+case "${0##*/}" in
+    codex-swap-yolo) set -- --yolo "$@" ;;
+esac
+entry=$(readlink -f -- "$0")
+root=${entry%/*}
+exec "$root/.venv/bin/python" "$root/codex_chat_swap.py" "$@"

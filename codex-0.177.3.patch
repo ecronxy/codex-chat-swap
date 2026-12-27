@@ -1,0 +1,106 @@
+diff --git i/codex-rs/tui/src/app/thread_routing.rs w/codex-rs/tui/src/app/thread_routing.rs
+index 2ad3669..275dafc 100644
+--- i/codex-rs/tui/src/app/thread_routing.rs
++++ w/codex-rs/tui/src/app/thread_routing.rs
+@@ -996,6 +996,19 @@ impl App {
+                 widget.accept_realtime_speech(*delivery_id);
+                 Ok(true)
+             }
++            AppCommand::SwapAccount => {
++                // The local bridge handles this marker before it reaches the app server.
++                let result = app_server
++                    .thread_shell_command(thread_id, ": codex-chat-swap".into())
++                    .await;
++                match result {
++                    Ok(()) => self
++                        .chat_widget
++                        .add_info_message("Switched ChatGPT account.".into(), /*hint*/ None),
++                    Err(error) => self.chat_widget.add_error_message(format!("{error:#}")),
++                }
++                Ok(true)
++            }
+             AppCommand::RunUserShellCommand { command } => {
+                 if app_server.thread_params_mode()
+                     == crate::app_server_session::ThreadParamsMode::Cloud
+diff --git i/codex-rs/tui/src/app/view_routing.rs w/codex-rs/tui/src/app/view_routing.rs
+index a14ffdd..e45b202 100644
+--- i/codex-rs/tui/src/app/view_routing.rs
++++ w/codex-rs/tui/src/app/view_routing.rs
+@@ -388,6 +388,7 @@ impl ThreadView {
+             | AppEvent::OpenReviewCustomPrompt
+             | AppEvent::CodexOp(
+                 AppCommand::RunUserShellCommand { .. }
++                | AppCommand::SwapAccount
+                 | AppCommand::UserTurn { .. }
+                 | AppCommand::OverrideTurnContext { .. }
+                 | AppCommand::ReloadUserConfig
+diff --git i/codex-rs/tui/src/app_command.rs w/codex-rs/tui/src/app_command.rs
+index 153d8ae..395caf9 100644
+--- i/codex-rs/tui/src/app_command.rs
++++ w/codex-rs/tui/src/app_command.rs
+@@ -130,6 +130,7 @@ pub(crate) enum AppCommand {
+     RunUserShellCommand {
+         command: String,
+     },
++    SwapAccount,
+     UserTurn {
+         turn_trigger: &'static str,
+         cloud_submission: CloudSubmissionIntent,
+diff --git i/codex-rs/tui/src/chatwidget/slash_dispatch.rs w/codex-rs/tui/src/chatwidget/slash_dispatch.rs
+index edb506f..b851ff7 100644
+--- i/codex-rs/tui/src/chatwidget/slash_dispatch.rs
++++ w/codex-rs/tui/src/chatwidget/slash_dispatch.rs
+@@ -455,6 +455,9 @@ impl ChatWidget {
+             SlashCommand::Presets => {
+                 self.open_quick_dial_menu();
+             }
++            SlashCommand::Swap => {
++                self.submit_op(AppCommand::SwapAccount);
++            }
+             SlashCommand::Plan => {
+                 self.apply_plan_slash_command();
+             }
+@@ -1398,6 +1401,7 @@ impl ChatWidget {
+             | SlashCommand::Rc
+             | SlashCommand::Pwd
+             | SlashCommand::Usage
++            | SlashCommand::Swap
+             | SlashCommand::DebugConfig
+             | SlashCommand::Ps
+             | SlashCommand::Stop
+diff --git i/codex-rs/tui/src/slash_command.rs w/codex-rs/tui/src/slash_command.rs
+index ef63335..fc3aa97 100644
+--- i/codex-rs/tui/src/slash_command.rs
++++ w/codex-rs/tui/src/slash_command.rs
+@@ -63,6 +63,7 @@ pub enum SlashCommand {
+     #[strum(to_string = "pwd", serialize = "cwd")]
+     Pwd,
+     Usage,
++    Swap,
+     DebugConfig,
+     Title,
+     Statusline,
+@@ -127,6 +128,7 @@ impl SlashCommand {
+             SlashCommand::Cd => "change the current working directory",
+             SlashCommand::Pwd => "show the current working directory",
+             SlashCommand::Usage => "view account usage or use a usage limit reset",
++            SlashCommand::Swap => "switch ChatGPT accounts in the current chat",
+             SlashCommand::DebugConfig => "show config layers and requirement sources for debugging",
+             SlashCommand::Title => "configure which items appear in the terminal title",
+             SlashCommand::Statusline => "configure which items appear in the status line",
+@@ -287,6 +289,7 @@ impl SlashCommand {
+             | SlashCommand::Plan
+             | SlashCommand::Cd
+             | SlashCommand::Clear
++            | SlashCommand::Swap
+             | SlashCommand::Logout
+             | SlashCommand::MemoryDrop
+             | SlashCommand::MemoryUpdate => false,
+@@ -340,6 +343,7 @@ impl SlashCommand {
+             SlashCommand::Copy => !cfg!(target_os = "android"),
+             SlashCommand::App => cfg!(any(target_os = "macos", target_os = "windows")),
+             SlashCommand::Voice => true,
++            SlashCommand::Swap => std::env::var_os("CODEX_CHAT_SWAP").is_some(),
+             SlashCommand::Rollout | SlashCommand::TestApproval => cfg!(debug_assertions),
+             _ => true,
+         }
